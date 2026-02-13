@@ -1,0 +1,621 @@
+###############################################################################
+# CNN-BiLSTM-Attention Model for Dynamic Prediction of CSA-AKI
+#
+# PART 2 of 2: Temporal Feature Importance Analysis and SHAP Interpretability
+#
+# Analyses performed:
+#   - Time window ablation (masking) experiments
+#   - Hourly temporal importance via ablation
+#   - Individual vital sign feature ablation
+#   - Gradient-based temporal importance analysis
+#   - Feature x time interaction importance matrices
+#   - SHAP (GradientExplainer) for both temporal and static features
+#   - Patient-level SHAP decomposition
+#   - Global feature importance ranking
+#   - Case study analysis (high-risk and low-risk patients)
+#
+# This script loads the trained model from Part 1 and performs all
+# interpretability analyses across Training, Internal Test, and
+# External Validation datasets.
+###############################################################################
+
+import numpy as np
+import pandas as pd
+import os
+import logging
+from typing import Dict, List, Tuple, Any
+
+from sklearn.metrics import roc_auc_score
+from sklearn.calibration import calibration_curve
+
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers, models
+
+import shap
+import warnings
+
+warnings.filterwarnings("ignore")
+
+
+# ============================================================================
+# Configuration (must match Part 1)
+# ============================================================================
+RANDOM_SEED = 2024
+N_TIME_STEPS = 25
+N_TEMPORAL_FEATURES = 4
+TEMPORAL_FEATURE_NAMES = ["Heart_Rate", "MAP", "Respiratory_Rate", "SpO2"]
+
+DATA_DIR = os.environ.get("CSA_AKI_DATA_DIR", os.path.join(".", "data"))
+OUTPUT_DIR = os.environ.get(
+    "CSA_AKI_OUTPUT_DIR", os.path.join(".", "outputs", "cnn_bilstm_attention")
+)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler(
+            os.path.join(OUTPUT_DIR, "cnn_bilstm_attention_analysis.log")
+        ),
+    ],
+)
+logger = logging.getLogger(__name__)
+
+np.random.seed(RANDOM_SEED)
+tf.random.set_seed(RANDOM_SEED)
+
+
+# ============================================================================
+# Section 1: Reload Self-Attention Layer and Trained Model
+# ============================================================================
+logger.info("=" * 70)
+logger.info("Section 1: Loading Trained Model and Data")
+logger.info("=" * 70)
+
+
+class SelfAttentionLayer(layers.Layer):
+    """Self-attention mechanism (must match Part 1 definition for model loading)."""
+
+    def __init__(self, return_attention=False, **kwargs):
+        self.return_attention = return_attention
+        super(SelfAttentionLayer, self).__init__(**kwargs)
+
+    def build(self, input_shape):
+        feature_dim = input_shape[-1]
+        self.W_attention = self.add_weight(
+            name="attention_weight",
+            shape=(feature_dim, feature_dim),
+            initializer="glorot_uniform",
+            trainable=True,
+        )
+        self.b_attention = self.add_weight(
+            name="attention_bias",
+            shape=(feature_dim,),
+            initializer="zeros",
+            trainable=True,
+        )
+        self.u_attention = self.add_weight(
+            name="context_vector",
+            shape=(feature_dim, 1),
+            initializer="glorot_uniform",
+            trainable=True,
+        )
+        super(SelfAttentionLayer, self).build(input_shape)
+
+    def call(self, x):
+        u_it = tf.tanh(tf.tensordot(x, self.W_attention, axes=1) + self.b_attention)
+        a_it = tf.tensordot(u_it, self.u_attention, axes=1)
+        a_it = tf.squeeze(a_it, -1)
+        attention_weights = tf.nn.softmax(a_it, axis=1)
+        attention_expanded = tf.expand_dims(attention_weights, -1)
+        weighted_input = x * attention_expanded
+        context_vector = tf.reduce_sum(weighted_input, axis=1)
+        if self.return_attention:
+            return context_vector, attention_weights
+        return context_vector
+
+    def get_config(self):
+        config = super(SelfAttentionLayer, self).get_config()
+        config.update({"return_attention": self.return_attention})
+        return config
+
+
+# Load trained model
+custom_objects = {"SelfAttentionLayer": SelfAttentionLayer}
+model = keras.models.load_model(
+    os.path.join(OUTPUT_DIR, "2.2_final_model"), custom_objects=custom_objects
+)
+logger.info("  Model loaded: %s parameters", f"{model.count_params():,}")
+
+
+# ============================================================================
+# Section 2: Reload Data
+# ============================================================================
+logger.info("")
+logger.info("=" * 70)
+logger.info("Section 2: Reloading Datasets")
+logger.info("=" * 70)
+
+
+def load_dataset(
+    data_dir, seq_filename, static_filename, dataset_label,
+    id_col="stay_id", target_col="aki_outcome",
+):
+    """Load temporal and static datasets (same as Part 1)."""
+    logger.info("  Loading %s...", dataset_label)
+
+    seq_path = os.path.join(data_dir, seq_filename)
+    static_path = os.path.join(data_dir, static_filename)
+
+    if seq_filename.endswith(".xlsx"):
+        seq_df = pd.read_excel(seq_path, engine="openpyxl")
+        static_df = pd.read_excel(static_path, engine="openpyxl")
+    else:
+        seq_df = pd.read_csv(seq_path)
+        static_df = pd.read_csv(static_path)
+
+    y = static_df[target_col].values
+    patient_ids = static_df[id_col].values
+    X_static = static_df.drop([id_col, target_col], axis=1).values
+    n = len(X_static)
+    X_seq = seq_df.drop(id_col, axis=1).values.reshape(n, N_TIME_STEPS, N_TEMPORAL_FEATURES)
+
+    logger.info("    Seq: %s | Static: %s | AKI: %.2f%%", X_seq.shape, X_static.shape, y.mean()*100)
+    return X_seq, X_static, y, patient_ids, seq_df, static_df
+
+
+X_train_seq, X_train_static, y_train, patient_ids_train, _, X_train_static_df = load_dataset(
+    DATA_DIR, "MIMIC_train_temporal_data.xlsx", "MIMIC_train_static_features.xlsx", "MIMIC-IV Train"
+)
+X_test_seq, X_test_static, y_test, patient_ids_test, _, X_test_static_df = load_dataset(
+    DATA_DIR, "MIMIC_test_temporal_data.xlsx", "MIMIC_test_static_features.xlsx", "MIMIC-IV Test"
+)
+X_val_seq, X_val_static, y_val, patient_ids_val, _, X_val_static_df = load_dataset(
+    DATA_DIR, "eICU_validation_temporal_data.xlsx", "eICU_validation_static_features.xlsx", "eICU Validation"
+)
+
+static_feature_names = list(
+    X_train_static_df.drop(["stay_id", "aki_outcome"], axis=1).columns
+)
+n_static_features = len(static_feature_names)
+
+# Generate predictions
+y_train_pred = model.predict([X_train_seq, X_train_static], verbose=0).flatten()
+y_test_pred = model.predict([X_test_seq, X_test_static], verbose=0).flatten()
+y_val_pred = model.predict([X_val_seq, X_val_static], verbose=0).flatten()
+
+logger.info("")
+logger.info("  Train AUC: %.4f", roc_auc_score(y_train, y_train_pred))
+logger.info("  Test  AUC: %.4f", roc_auc_score(y_test, y_test_pred))
+logger.info("  eICU  AUC: %.4f", roc_auc_score(y_val, y_val_pred))
+
+
+# ============================================================================
+# Section 3: Temporal Feature Importance via Ablation Studies
+# ============================================================================
+logger.info("")
+logger.info("=" * 70)
+logger.info("Section 3: Temporal Feature Importance Analysis")
+logger.info("=" * 70)
+
+
+def run_ablation_study(
+    trained_model: keras.Model,
+    X_seq: np.ndarray,
+    X_static: np.ndarray,
+    y_true: np.ndarray,
+    y_pred_baseline: np.ndarray,
+    dataset_name: str,
+    output_dir: str = OUTPUT_DIR,
+) -> None:
+    """
+    Comprehensive ablation study for temporal feature importance.
+
+    Performs four types of analysis:
+    1. Time window ablation (0-6h, 6-12h, 12-18h, 18-24h, etc.)
+    2. Hourly ablation (each of 25 time steps individually)
+    3. Feature-wise ablation (each vital sign independently)
+    4. Gradient-based temporal importance
+    5. Feature x time interaction importance matrix
+
+    Masked values are replaced with the population mean to neutralize
+    the contribution of that time period or feature.
+
+    Parameters
+    ----------
+    trained_model : keras.Model
+    X_seq : np.ndarray, shape (n, 25, 4)
+    X_static : np.ndarray
+    y_true : np.ndarray
+    y_pred_baseline : np.ndarray
+    dataset_name : str
+    output_dir : str
+    """
+    logger.info("\n  Ablation study for %s...", dataset_name)
+
+    baseline_auc = roc_auc_score(y_true, y_pred_baseline)
+    logger.info("    Baseline AUC: %.4f", baseline_auc)
+
+    # ----- 3.1: Time Window Ablation -----
+    logger.info("    3.1 Time window ablation...")
+    time_windows = [
+        ("0-6h", 0, 6),
+        ("6-12h", 6, 12),
+        ("12-18h", 12, 18),
+        ("18-24h", 18, 24),
+        ("0-12h", 0, 12),
+        ("12-24h", 12, 24),
+    ]
+
+    window_results = []
+    for window_name, start_h, end_h in time_windows:
+        X_masked = X_seq.copy()
+        population_mean = np.mean(X_seq[:, start_h:end_h, :], axis=(0, 1))
+        X_masked[:, start_h:end_h, :] = population_mean
+
+        y_masked_pred = trained_model.predict(
+            [X_masked, X_static], verbose=0
+        ).flatten()
+        masked_auc = roc_auc_score(y_true, y_masked_pred)
+        auc_drop = baseline_auc - masked_auc
+
+        window_results.append(
+            {
+                "Time_Window": window_name,
+                "Start_Hour": start_h,
+                "End_Hour": end_h,
+                "Baseline_AUC": baseline_auc,
+                "Masked_AUC": masked_auc,
+                "AUC_Drop": auc_drop,
+                "Importance_Percent": (auc_drop / baseline_auc) * 100
+                if baseline_auc > 0
+                else 0.0,
+            }
+        )
+        logger.info(
+            "      %s: AUC=%.4f, drop=%.4f", window_name, masked_auc, auc_drop
+        )
+
+    pd.DataFrame(window_results).to_csv(
+        os.path.join(output_dir, f"2.13_time_window_ablation_{dataset_name}.csv"),
+        index=False,
+    )
+
+    # ----- 3.2: Hourly Ablation -----
+    logger.info("    3.2 Hourly ablation (25 time steps)...")
+    hourly_results = []
+    for hour in range(N_TIME_STEPS):
+        X_masked = X_seq.copy()
+        hour_mean = np.mean(X_seq[:, hour, :], axis=0)
+        X_masked[:, hour, :] = hour_mean
+
+        y_masked_pred = trained_model.predict(
+            [X_masked, X_static], verbose=0
+        ).flatten()
+        masked_auc = roc_auc_score(y_true, y_masked_pred)
+        auc_drop = baseline_auc - masked_auc
+
+        hourly_results.append(
+            {
+                "Hour": hour,
+                "Baseline_AUC": baseline_auc,
+                "Masked_AUC": masked_auc,
+                "AUC_Drop": auc_drop,
+                "Importance_Percent": (auc_drop / baseline_auc) * 100
+                if baseline_auc > 0
+                else 0.0,
+            }
+        )
+
+    pd.DataFrame(hourly_results).to_csv(
+        os.path.join(output_dir, f"2.14_hourly_importance_{dataset_name}.csv"),
+        index=False,
+    )
+
+    # ----- 3.3: Feature-wise Ablation -----
+    logger.info("    3.3 Feature-wise ablation...")
+    feature_results = []
+    for feat_idx, feat_name in enumerate(TEMPORAL_FEATURE_NAMES):
+        X_masked = X_seq.copy()
+        feat_mean = np.mean(X_seq[:, :, feat_idx])
+        X_masked[:, :, feat_idx] = feat_mean
+
+        y_masked_pred = trained_model.predict(
+            [X_masked, X_static], verbose=0
+        ).flatten()
+        masked_auc = roc_auc_score(y_true, y_masked_pred)
+        auc_drop = baseline_auc - masked_auc
+
+        feature_results.append(
+            {
+                "Feature": feat_name,
+                "Feature_Index": feat_idx,
+                "Baseline_AUC": baseline_auc,
+                "Masked_AUC": masked_auc,
+                "AUC_Drop": auc_drop,
+                "Importance_Percent": (auc_drop / baseline_auc) * 100
+                if baseline_auc > 0
+                else 0.0,
+            }
+        )
+        logger.info(
+            "      %s: AUC=%.4f, drop=%.4f", feat_name, masked_auc, auc_drop
+        )
+
+    pd.DataFrame(feature_results).sort_values(
+        "AUC_Drop", ascending=False
+    ).to_csv(
+        os.path.join(output_dir, f"2.15_feature_ablation_{dataset_name}.csv"),
+        index=False,
+    )
+
+    # ----- 3.4: Gradient-Based Temporal Importance -----
+    logger.info("    3.4 Gradient-based temporal importance...")
+    with tf.GradientTape() as tape:
+        X_tensor = tf.constant(X_seq, dtype=tf.float32)
+        X_static_tensor = tf.constant(X_static, dtype=tf.float32)
+        tape.watch(X_tensor)
+        predictions = trained_model([X_tensor, X_static_tensor])
+
+    gradients = tape.gradient(predictions, X_tensor).numpy()
+
+    # Time-averaged gradient importance
+    time_gradients = np.mean(np.abs(gradients), axis=(0, 2))
+    max_grad = np.max(time_gradients) if np.max(time_gradients) > 0 else 1.0
+
+    pd.DataFrame(
+        {
+            "Hour": range(N_TIME_STEPS),
+            "Mean_Gradient": time_gradients,
+            "Normalized_Importance": time_gradients / max_grad * 100,
+        }
+    ).to_csv(
+        os.path.join(
+            output_dir, f"2.16_time_gradient_importance_{dataset_name}.csv"
+        ),
+        index=False,
+    )
+
+    # ----- 3.5: Feature x Time Interaction Importance -----
+    logger.info("    3.5 Feature x time interaction importance matrix...")
+    feature_time_data = {"hour": list(range(N_TIME_STEPS))}
+
+    for feat_idx, feat_name in enumerate(TEMPORAL_FEATURE_NAMES):
+        feat_grads = np.abs(gradients[:, :, feat_idx])
+        mean_imp = np.mean(feat_grads, axis=0)
+        std_imp = np.std(feat_grads, axis=0)
+
+        feature_time_data[f"mean_importance_{feat_name}"] = mean_imp
+        feature_time_data[f"std_importance_{feat_name}"] = std_imp
+
+    pd.DataFrame(feature_time_data).to_csv(
+        os.path.join(
+            output_dir, f"3.5_feature_time_importance_{dataset_name}.csv"
+        ),
+        index=False,
+    )
+
+    logger.info("    Ablation study for %s complete", dataset_name)
+
+
+# Run ablation studies for all datasets
+run_ablation_study(
+    model, X_train_seq, X_train_static, y_train, y_train_pred, "MIMIC_IV_Train"
+)
+run_ablation_study(
+    model, X_test_seq, X_test_static, y_test, y_test_pred, "MIMIC_IV_Test"
+)
+run_ablation_study(
+    model, X_val_seq, X_val_static, y_val, y_val_pred, "eICU_Validation"
+)
+
+
+# ============================================================================
+# Section 4: SHAP Interpretability Analysis
+# ============================================================================
+logger.info("")
+logger.info("=" * 70)
+logger.info("Section 4: SHAP Interpretability Analysis (GradientExplainer)")
+logger.info("=" * 70)
+
+logger.info("  Creating SHAP GradientExplainer with full training set as background...")
+background_data = [X_train_seq, X_train_static]
+explainer = shap.GradientExplainer(model, background_data)
+logger.info("  Background samples: %d", len(X_train_seq))
+
+
+def parse_shap_values(
+    shap_values: Any,
+    X_seq: np.ndarray,
+    X_static: np.ndarray,
+    explainer_obj,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Robustly parse SHAP return values to extract temporal and static
+    SHAP value arrays, handling various output formats from different
+    versions of the SHAP library.
+
+    Parameters
+    ----------
+    shap_values : list or np.ndarray
+        Raw output from explainer.shap_values().
+    X_seq, X_static : np.ndarray
+        Original input arrays (for fallback computation).
+    explainer_obj : shap.GradientExplainer
+
+    Returns
+    -------
+    shap_seq : np.ndarray, shape (n, 25, 4)
+    shap_static : np.ndarray, shape (n, n_static)
+    """
+    if isinstance(shap_values, list):
+        if len(shap_values) == 2:
+            shap_seq = shap_values[0]
+            shap_static = shap_values[1]
+        elif len(shap_values) == 1:
+            inner = shap_values[0]
+            if isinstance(inner, list) and len(inner) == 2:
+                shap_seq = inner[0]
+                shap_static = inner[1]
+            else:
+                # Fallback: compute separately
+                logger.info("    Fallback: computing SHAP values separately per branch")
+                sv_seq = explainer_obj.shap_values(
+                    [X_seq, np.zeros_like(X_static)]
+                )
+                sv_static = explainer_obj.shap_values(
+                    [np.zeros_like(X_seq), X_static]
+                )
+                shap_seq = sv_seq[0] if isinstance(sv_seq, list) else sv_seq
+                shap_static = (
+                    sv_static[-1]
+                    if isinstance(sv_static, list) and len(sv_static) > 1
+                    else (
+                        sv_static[0]
+                        if isinstance(sv_static, list)
+                        else sv_static
+                    )
+                )
+        else:
+            logger.info(
+                "    Unexpected SHAP output length=%d, using fallback",
+                len(shap_values),
+            )
+            sv_seq = explainer_obj.shap_values(
+                [X_seq, np.zeros_like(X_static)]
+            )
+            sv_static = explainer_obj.shap_values(
+                [np.zeros_like(X_seq), X_static]
+            )
+            shap_seq = sv_seq[0] if isinstance(sv_seq, list) else sv_seq
+            shap_static = (
+                sv_static[-1]
+                if isinstance(sv_static, list) and len(sv_static) > 1
+                else (
+                    sv_static[0]
+                    if isinstance(sv_static, list)
+                    else sv_static
+                )
+            )
+    else:
+        logger.info("    Non-list SHAP output, using fallback")
+        sv_seq = explainer_obj.shap_values([X_seq, np.zeros_like(X_static)])
+        sv_static = explainer_obj.shap_values([np.zeros_like(X_seq), X_static])
+        shap_seq = sv_seq[0] if isinstance(sv_seq, list) else sv_seq
+        shap_static = (
+            sv_static[-1]
+            if isinstance(sv_static, list) and len(sv_static) > 1
+            else (sv_static[0] if isinstance(sv_static, list) else sv_static)
+        )
+
+    return shap_seq, shap_static
+
+
+def compute_comprehensive_shap(
+    X_seq: np.ndarray,
+    X_static: np.ndarray,
+    patient_ids: np.ndarray,
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    dataset_name: str,
+    output_dir: str = OUTPUT_DIR,
+) -> None:
+    """
+    Compute and save comprehensive SHAP analysis for a dataset.
+
+    Outputs:
+    - 2.17: Detailed SHAP values (temporal and static, wide format)
+    - 2.18: Patient-level temporal SHAP (long format, per hour per feature)
+    - 2.19: Global feature importance ranking
+    - 2.20: Temporal dimension importance (aggregated over features)
+    - 2.21: Feature x time interaction SHAP matrix
+    - 2.22: Case study decomposition (top 5 high/low risk patients)
+
+    Parameters
+    ----------
+    X_seq : np.ndarray, shape (n, 25, 4)
+    X_static : np.ndarray
+    patient_ids : np.ndarray
+    y_true : np.ndarray
+    y_pred : np.ndarray
+    dataset_name : str
+    output_dir : str
+    """
+    logger.info("")
+    logger.info("  " + "=" * 60)
+    logger.info("  SHAP analysis for %s (all %d samples)", dataset_name, len(X_seq))
+    logger.info("  " + "=" * 60)
+
+    n_samples = len(X_seq)
+
+    # Compute SHAP values
+    logger.info("    Computing SHAP values...")
+    shap_raw = explainer.shap_values([X_seq, X_static])
+    shap_seq, shap_static = parse_shap_values(
+        shap_raw, X_seq, X_static, explainer
+    )
+
+    logger.info("    shap_seq shape: %s", shap_seq.shape)
+    logger.info("    shap_static shape: %s", shap_static.shape)
+
+    # ----- 2.17: Detailed SHAP values (wide format) -----
+    logger.info("    Saving 2.17: Detailed SHAP values (wide format)...")
+
+    # Temporal SHAP (wide)
+    shap_seq_flat = shap_seq.reshape(n_samples, -1)
+    seq_col_names = [
+        f"{feat}_hour{h}" for feat in TEMPORAL_FEATURE_NAMES for h in range(N_TIME_STEPS)
+    ]
+    feat_vals_flat = X_seq.reshape(n_samples, -1)
+
+    detail_seq_df = pd.DataFrame(
+        {"patient_id": patient_ids, "y_true": y_true, "y_pred": y_pred}
+    )
+    detail_seq_df = pd.concat(
+        [
+            detail_seq_df,
+            pd.DataFrame(
+                feat_vals_flat, columns=[f"value_{c}" for c in seq_col_names]
+            ),
+            pd.DataFrame(
+                shap_seq_flat, columns=[f"shap_{c}" for c in seq_col_names]
+            ),
+        ],
+        axis=1,
+    )
+    detail_seq_df.to_csv(
+        os.path.join(output_dir, f"2.17_shap_detail_time_{dataset_name}.csv"),
+        index=False,
+    )
+
+    # Static SHAP (wide)
+    detail_static_df = pd.DataFrame(
+        {"patient_id": patient_ids, "y_true": y_true, "y_pred": y_pred}
+    )
+    detail_static_df = pd.concat(
+        [
+            detail_static_df,
+            pd.DataFrame(
+                X_static,
+                columns=[f"value_{c}" for c in static_feature_names],
+            ),
+            pd.DataFrame(
+                shap_static,
+                columns=[f"shap_{c}" for c in static_feature_names],
+            ),
+        ],
+        axis=1,
+    )
+    detail_static_df.to_csv(
+        os.path.join(output_dir, f"2.17_shap_detail_static_{dataset_name}.csv"),
+        index=False,
+    )
+    logger.info("      Saved")
+
+    # ----- 2.18: Patient-level temporal SHAP (long format) -----
+    logger.info("    Saving 2.18: Patient-level temporal SHAP (long format)...")
+    records = []
+    for pidx in
